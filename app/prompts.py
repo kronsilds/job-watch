@@ -15,7 +15,13 @@ _DATA = Path(__file__).resolve().parent / "data"
 # Task tiers: which model to use for a given task.
 #   heavy -> LLM_MODEL_HEAVY (puissant, lent, pour l'analyse poussée)
 #   light -> LLM_MODEL_LIGHT (léger, rapide, pour la rédaction/classification)
-SUPPORTED_TASKS = ("analyze_profile", "generate", "generate_cv", "complete_profile", "refine_profile", "market_summary", "market_analysis", "writer_pitch", "writer_cv_ats", "reviewer")
+SUPPORTED_TASKS = ("analyze_profile", "generate", "generate_cv", "complete_profile", "refine_profile", "market_summary", "market_analysis", "writer_pitch", "writer_cv_ats", "reviewer", "guard_classify")
+
+# Variables de gabarit qui portent une consigne (déjà filtrée par
+# ``guardrails.check_instruction`` ou produite par le code) : nettoyées mais
+# pas encadrées comme données. Toutes les autres sont des données externes.
+INSTRUCTION_KEYS = frozenset({"instruction", "user_comments", "feedback",
+                              "document_type", "context", "labels"})
 
 
 def _read(name: str) -> dict:
@@ -53,16 +59,34 @@ class PromptRenderer:
         return self.data.get(task, {}).get("tier", "heavy")
 
     def render(self, task: str, **kwargs) -> tuple[str, str]:
+        """Rend ``(system, user)`` pour ``task``.
+
+        Garde-fous (voir ``app/guardrails.py``) : chaque valeur est nettoyée
+        (caractères invisibles) et ses passages d'injection connus sont
+        neutralisés ; les **données** (CV, annonce, profil, brouillon…) sont
+        en plus encadrées par ``<donnees_externes>`` et le prompt système
+        rappelle qu'elles ne contiennent jamais de consigne.
+        """
+        from .guardrails import DATA_RULE, sanitize_rules, wrap_data
+
         block = self.data.get(task)
         if not block:
             raise KeyError(f"Prompt inconnu : {task!r}")
         system = block["system"]
         user = block["user"]
+        wrapped = False
         for key, value in kwargs.items():
             token = "{" + key + "}"
-            text = _to_text(value)
+            if token not in system and token not in user:
+                continue
+            if key in INSTRUCTION_KEYS:
+                text, _ = sanitize_rules(_to_text(value))
+            else:
+                text, wrapped = wrap_data(key, _to_text(value)), True
             system = system.replace(token, text)
             user = user.replace(token, text)
+        if wrapped:
+            system += DATA_RULE
         return system, user
 
 

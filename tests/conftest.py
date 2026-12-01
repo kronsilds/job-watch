@@ -25,3 +25,13 @@ def _single_user_unless_multiuser(monkeypatch, request):
         monkeypatch.setenv("JOBWATCH_SINGLE_USER", "1")
     else:
         monkeypatch.delenv("JOBWATCH_SINGLE_USER", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _guardrails_offline(monkeypatch):
+    # Classifier LLM des garde-fous coupé (une clé peut être dans `.env`) et
+    # limite de débit désactivée : les tests dédiés les réactivent eux-mêmes.
+    monkeypatch.setenv("JOBWATCH_GUARD_LLM", "0")
+    monkeypatch.setenv("JOBWATCH_LLM_RATE_LIMITS", "off")
+    from app.guardrails import rate_limiter
+    rate_limiter.reset()
