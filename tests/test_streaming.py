@@ -129,7 +129,7 @@ def test_profile_refine_stream_emits_progress_then_result(tmp_path, monkeypatch)
     assert r.headers['content-type'].startswith('text/event-stream')
     events = _frames(r.text)
     steps = [e['step'] for e in events if e['type'] == 'progress']
-    assert steps[:2] == ['prepare', 'model']
+    assert steps[:3] == ['guard', 'prepare', 'model']
     assert 'apply' in steps and 'summary' in steps
     assert events[-1]['type'] == 'done'
     result = events[-1]['result']
