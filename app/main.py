@@ -409,7 +409,7 @@ def search_now_stream(request:Request,source:str='demo',enrich_skills:bool=True)
  def gen():yield from _search_now_steps(source,enrich_skills,uid)
  return _stream(_safe(gen()))
 @_quota_scoped
-def _campaign_steps(source:str,enrich_skills:bool,analyze_market:bool, uid=None):
+def _campaign_steps(source:str,enrich_skills:bool,analyze_market:bool, uid=None, light:bool=False):
  d=db();profile_data=_load_profile_data(d,uid);report=None
  if not profile_data:
   yield P.error('Profil non validé : créez puis validez le profil (PUT /api/profile avec validate_profile=true) avant de lancer une campagne.');return
@@ -430,7 +430,7 @@ def _campaign_steps(source:str,enrich_skills:bool,analyze_market:bool, uid=None)
  total=d.query(Job).count()
  yield P.progress('scoring',f'Note finale (scoring pondéré) de {total} offre(s)…')
  score_all(d,profile_data,uid)
- if source in ('web','auto') or source in sources_for(profile_data):
+ if not light and (source in ('web','auto') or source in sources_for(profile_data)):
   yield from _liveness_steps(d,profile_data,uid)
  rmap=ratings_map(d,uid);views=[overlay_job(j,rmap.get(j.id),uid,profile_data) for j in d.query(Job).all()]
  shortlisted=sum(1 for s,_c,dec,_e in views if (s or 0)>=7 and dec=='new');retained=sum(1 for _s,_c,dec,_e in views if dec=='retained')
@@ -442,13 +442,19 @@ def _campaign_steps(source:str,enrich_skills:bool,analyze_market:bool, uid=None)
   analysis=market_analyzer(profile_data,d,uid)
  d.add(Event(user_id=uid,kind='campaign',message='Campaign completed',metadata_json={'source':source,'imported':n,'processed':total,'shortlisted':shortlisted,'retained':retained,'report':report}));d.commit()
  yield P.done({'imported':n,'processed':total,'shortlisted':shortlisted,'retained':retained,'source':source,'report':report,'market':summary,'market_summary':market_note,'market_analysis':analysis})
+@app.get('/api/campaign/sources')
+def campaign_sources(request:Request):
+ """Connecteurs que la veille interroge pour ce profil : l'interface lance une requête par source (limite de durée des requêtes Vercel)."""
+ d=db();uid=_uid(current_user(request,d));pd=_load_profile_data(d,uid)
+ if not pd:raise HTTPException(400,'Profil non validé : créez puis validez le profil avant de lancer une campagne.')
+ return {'sources':sources_for(pd)}
 @app.post('/api/campaign/run')
-def run_campaign(request:Request,source:str='demo',enrich_skills:bool=True,analyze_market:bool=True):
- return _consume(_campaign_steps(source,enrich_skills,analyze_market,_uid(current_user(request,db()))))
+def run_campaign(request:Request,source:str='demo',enrich_skills:bool=True,analyze_market:bool=True,light:bool=False):
+ return _consume(_campaign_steps(source,enrich_skills,analyze_market,_uid(current_user(request,db())),light))
 @app.post('/api/campaign/run/stream')
-def run_campaign_stream(request:Request,source:str='demo',enrich_skills:bool=True,analyze_market:bool=True):
+def run_campaign_stream(request:Request,source:str='demo',enrich_skills:bool=True,analyze_market:bool=True,light:bool=False):
  uid=_uid(current_user(request,db()))
- def gen():yield from _campaign_steps(source,enrich_skills,analyze_market,uid)
+ def gen():yield from _campaign_steps(source,enrich_skills,analyze_market,uid,light)
  return _stream(_safe(gen()))
 @app.post('/api/import')
 def import_manual(request:Request,file:UploadFile=File(...)):
