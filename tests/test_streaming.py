@@ -195,3 +195,29 @@ def test_search_now_stream_shows_url_and_request_steps(tmp_path, monkeypatch):
                 if e.get('step') in ('request_done', 'request_error')]
     assert len(finished) == len(starts)
     assert events[-1]['type'] == 'done'
+
+
+def test_campaign_sources_endpoint_lists_profile_sources(tmp_path, monkeypatch):
+    """L'interface lance une requête par source : elle a besoin de la liste."""
+    c = _client(tmp_path, monkeypatch)
+    assert c.get('/api/campaign/sources').status_code == 400  # profil non validé
+    d = main.db()
+    d.add(Profile(status='validated', data={'skills': ['sql'], 'sources': ['adzuna', 'linkedin']}))
+    d.commit()
+    r = c.get('/api/campaign/sources')
+    assert r.status_code == 200
+    assert r.json()['sources'][:2] == ['adzuna', 'linkedin']
+
+
+def test_campaign_light_skips_liveness(tmp_path, monkeypatch):
+    """light=true : pas de vérification des annonces (réservée à la dernière source)."""
+    c = _client(tmp_path, monkeypatch)
+    _seed_profile()
+    calls = []
+    monkeypatch.setattr(main, '_liveness_steps', lambda *a, **k: calls.append(1) or iter(()))
+    monkeypatch.setattr(main, 'sources_for', lambda pd: ['demo'])
+    r = c.post('/api/campaign/run?source=demo&analyze_market=false&light=true')
+    assert r.status_code == 200, r.text
+    assert calls == []
+    c.post('/api/campaign/run?source=demo&analyze_market=false&light=false')
+    assert calls == [1]

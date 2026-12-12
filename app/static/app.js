@@ -68,7 +68,30 @@ function agentFeedStep(text,state='current',detail=''){const steps=$('agentFeedS
 function agentFeedEvent(evt){const bad=['source_error','request_error'].includes(evt.step||'');const err=bad&&evt.error&&!(evt.message||'').includes(evt.error)?evt.error:'';const detail=[err,evt.url||''].filter(Boolean).join(' · ');agentFeedStep(evt.message,bad?'error':'current',detail)}
 function agentFeedFinish(state='done'){const f=$('agentFeed');f.classList.add(state);clearTimeout(agentHideTimer);agentHideTimer=setTimeout(()=>{f.hidden=true},state==='error'?10000:6000)}
 function closeAgentFeed(){clearTimeout(agentHideTimer);$('agentFeed').hidden=true}
-async function runCampaign(){const btn=$('campaignBtn');btn.dataset.idle='Lancer la veille';busy(btn,true,'Veille en cours…');const src='web';agentFeedStart('Veille des offres');try{const r=await streamPost('/api/campaign/run/stream?source='+src,{method:'POST'},evt=>{if(evt.type==='progress')agentFeedEvent(evt)});const found=plural(r.imported,'nouvelle offre','nouvelles offres');agentFeedStep(`Terminé : ${found}, ${r.shortlisted} à examiner.`,'done');agentFeedFinish();busy(btn,false);message(`Veille terminée : ${found} sur ${plural(r.processed,'offre analysée','offres analysées')}, ${r.shortlisted} à examiner.`);renderCampaignReport(r);renderMarketAnalysis(r.market_analysis);loadOverview();loadJobs();showTab('market')}catch(e){busy(btn,false);agentFeedStep(e.message,'error');agentFeedFinish('error');message(e.message,'error');showTab(currentProfileStatus==='validated'?'market':'profile')}}
+async function runCampaign(){
+ /* Une requête par source : chacune reste sous la limite de durée d'une requête Vercel (300 s). Seule la dernière fait la vérification des annonces et la synthèse du marché. */
+ const btn=$('campaignBtn');btn.dataset.idle='Lancer la veille';busy(btn,true,'Veille en cours…');agentFeedStart('Veille des offres');
+ const agg={imported:0,processed:0,shortlisted:0,retained:0,report:{sources:{},total_raw:0,total_unique:0}};let ok=0,lastErr=null;
+ try{
+  const list=(await api('/api/campaign/sources')).sources||[];
+  if(!list.length)throw new Error('Aucune source à interroger pour ce profil.');
+  for(let i=0;i<list.length;i++){
+   const name=list[i],light=i<list.length-1;
+   agentFeedStep(`Source ${i+1}/${list.length} : ${SOURCE_LABELS[name]||name}`);
+   try{
+    const r=await streamPost('/api/campaign/run/stream?source='+encodeURIComponent(name)+'&analyze_market=false&light='+light,{method:'POST'},evt=>{if(evt.type==='progress')agentFeedEvent(evt)});
+    ok++;agg.imported+=r.imported||0;agg.processed=r.processed||agg.processed;agg.shortlisted=r.shortlisted||0;agg.retained=r.retained||0;
+    const rep=r.report||{};Object.assign(agg.report.sources,rep.sources||{});agg.report.total_raw+=rep.total_raw||0;agg.report.total_unique+=rep.total_unique||0;
+   }catch(e){lastErr=e;agg.report.sources[name]={count:0,error:e.message};agentFeedStep(`${SOURCE_LABELS[name]||name} : ${e.message}`,'error')}
+   loadJobs()
+  }
+  if(!ok)throw lastErr||new Error('Aucune source n’a répondu.');
+  const found=plural(agg.imported,'nouvelle offre','nouvelles offres');
+  agentFeedStep(`Terminé : ${found}, ${agg.shortlisted} à examiner.`,'done');agentFeedFinish();busy(btn,false);
+  message(`Veille terminée : ${found} sur ${plural(agg.processed,'offre analysée','offres analysées')}, ${agg.shortlisted} à examiner.`);
+  renderCampaignReport(agg);loadOverview();loadJobs();showTab('market');runMarketAnalysis()
+ }catch(e){busy(btn,false);agentFeedStep(e.message,'error');agentFeedFinish('error');message(e.message,'error');loadOverview();loadJobs();showTab(currentProfileStatus==='validated'?'market':'profile')}
+}
 function renderCampaignReport(r){
  const box=$('campaignReport');if(!r||!r.report){box.hidden=true;return}
  const s=r.report.sources||{}; const rows=Object.entries(s).map(([k,v])=>`<div><strong>${safe(SOURCE_LABELS[k]||k)}</strong><span class="${v.error?'error':'ok'}">${plural(v.count||0,'offre')}${v.error?' · '+safe(v.error):''}</span></div>`).join('')
@@ -109,6 +132,7 @@ async function importOfferUrl(){
   message(e.message,'error')
  }finally{if(btn){btn.disabled=false;btn.textContent=idle}}
 }
+async function runMarketAnalysis(){/* 2e appel : l'analyse LLM sort de la campagne pour tenir dans la limite de durée d'une requête Vercel */try{message('Analyse du marché en cours…');const m=await api('/api/market?analysis=true');renderMarketAnalysis(m.analysis);message('Analyse du marché terminée.')}catch(e){message('Analyse du marché indisponible : '+e.message,'error')}}
 function renderMarketAnalysis(a){
  const box=$('marketAnalysis');if(!a){box.hidden=true;return}
  const kw=(a.keywords||[]).map(s=>'<span>'+safe(s)+'</span>').join('')
