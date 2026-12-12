@@ -90,6 +90,18 @@ def _parse_json(content: str) -> dict:
     return result
 
 
+class ContentPolicyBlocked(RuntimeError):
+    """Requête refusée par le filtre de contenu du fournisseur (inutile de réessayer)."""
+
+
+_POLICY_MARKERS = ("content_policy", "content policy", "content_filter", "content filter")
+
+
+def _is_policy_block(exc: Exception) -> bool:
+    text = str(exc).lower()
+    return any(marker in text for marker in _POLICY_MARKERS)
+
+
 class LLMProvider:
     name = "base"
     model_used = ""
@@ -130,6 +142,12 @@ class LLMProvider:
         """Exécute une tâche générique déclarée dans ``prompts.json``
         (ex. ``writer_pitch``, ``writer_cv_ats``, ``reviewer``)."""
         raise NotImplementedError
+
+    def classify_input(self, context: str, text: str, labels: list[str]) -> dict:
+        """Garde-fou : classe un texte (consigne ou document) pour
+        ``app/guardrails.py``. ``{}`` = pas de verdict (aucun modèle) : seules
+        les règles locales s'appliquent."""
+        return {}
 
 
 def _market_count(market: dict) -> str:
@@ -404,6 +422,14 @@ class RemoteProvider(LLMProvider):
         return {"profile": refined,
                 "changes_summary": str(result.get("changes_summary") or "")}
 
+    def classify_input(self, context: str, text: str, labels: list[str]) -> dict:
+        # light tier, température 0 : classification courte et stable
+        model = _model(heavy=False)
+        system, user = prompt_renderer.render(
+            "guard_classify", context=context, labels=", ".join(labels), text=text)
+        self.model_used = model
+        return self._generate("guard-classify", system, user, model, temperature=0.0)
+
     def enrich_offer(self, offer: dict) -> dict:
         # light tier: extraction ciblée des champs manquants de l'annonce
         model = _model(heavy=False)
@@ -511,6 +537,10 @@ class OpenAICompatibleProvider(RemoteProvider):
                 raise RuntimeError("Réponse LLM vide")
             return _parse_json(content)
         except Exception as exc:
+            if _is_policy_block(exc):
+                # Le repli HTTP renverrait la même requête au même filtre.
+                obs.update_generation(metadata={"sdk_error": str(exc)[:500]})
+                raise ContentPolicyBlocked(str(exc)[:500]) from exc
             print(f"[LLM] SDK openai échoué, repli HTTP direct : {exc}")
             obs.update_generation(metadata={"sdk_error": str(exc)[:500]})
 
@@ -727,6 +757,18 @@ class FallbackProvider(LLMProvider):
         return self._run("refine-profile", {"instruction": instruction, "profile": profile},
                          lambda: self.primary.refine_profile(instruction, profile, cv_text),
                          lambda: self.fallback.refine_profile(instruction, profile, cv_text))
+
+    def classify_input(self, context: str, text: str, labels: list[str]) -> dict:
+        # Panne du classifier = pas de verdict ({}) : le garde-fou reste
+        # fail-open. Un blocage par le filtre de contenu du fournisseur est en
+        # revanche un signal : il remonte à ``guardrails`` qui refuse.
+        try:
+            return self.primary.classify_input(context, text, labels)
+        except ContentPolicyBlocked:
+            raise
+        except Exception as exc:
+            print(f"[LLM] guard-classify : classifier indisponible ({exc})")
+            return self.fallback.classify_input(context, text, labels)
 
     def enrich_offer(self, offer: dict) -> dict:
         summary = {k: offer.get(k) for k in ("title", "company", "url") if offer.get(k)}

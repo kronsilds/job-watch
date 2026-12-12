@@ -1,6 +1,6 @@
 from pathlib import Path
 import tempfile
-from fastapi import FastAPI,Request,UploadFile,File,HTTPException
+from fastapi import FastAPI,Request,UploadFile,File,HTTPException,Depends
 from fastapi.responses import HTMLResponse,RedirectResponse,StreamingResponse
 from fastapi.templating import Jinja2Templates
 from fastapi.staticfiles import StaticFiles
@@ -23,6 +23,8 @@ from .signals import job_signals
 from .market import analyze,summarize,analyze_market as market_analyzer
 from .config import DEMO_PATH
 from . import observability as _obs
+from . import guardrails as _guard
+from .guardrails import GuardrailRefusal
 from fastapi.openapi.utils import get_openapi
 from fastapi.security import HTTPBearer
 app=FastAPI(title='Job Watch — veille emploi',description='Veille emploi explicable, sans scraping.\n\n## Authentification (Bearer)\n\n1. Créez un compte : `POST /api/auth/register` avec `{"username": "alice", "password": "secret123"}`.\n2. Récupérez le `token` de la réponse (ou via `POST /api/auth/login`).\n3. Cliquez sur **Authorize** (cadenas en haut à droite), collez `VOTRE_TOKEN` (sans `Bearer `, Swagger l\u2019ajoute).\n4. Toutes les routes verrouillées (🔒) envoient alors `Authorization: Bearer <token>`.',version='3')
@@ -128,6 +130,32 @@ def current_user(request:Request, d=None, required=True):
  finally:
   pass
 def _uid(user):return user.id if user is not None else None
+def llm_rate_limit(request:Request):
+ """Limite de débit des routes qui appellent un LLM (par compte et par IP).
+
+ Voir ``guardrails.RateLimiter`` (``JOBWATCH_LLM_RATE_LIMITS``) : 429 avec
+ ``Retry-After`` au-delà de la limite.
+ """
+ keys=['ip:'+(request.client.host if request.client else 'unknown')]
+ uid=_trace_user_id(request)
+ if uid is not None:keys.append(f'user:{uid}')
+ wait=_guard.rate_limiter.hit(keys)
+ if wait:raise HTTPException(429,f'Trop de demandes au modèle IA : réessayez dans {wait} s.',headers={'Retry-After':str(wait)})
+LLM_LIMITED=[Depends(llm_rate_limit)]
+def _audit_guard(d, uid, kind, message, meta):
+ """Trace un refus ou une neutralisation des garde-fous dans l'audit du compte."""
+ from .applications import audit as _audit
+ try:
+  _audit(d,kind,message,meta,uid);d.commit()
+ except Exception:
+  d.rollback()
+def _check_instruction(d, uid, text, context):
+ """Classifier de consigne : renvoie la consigne nettoyée ou lève GuardrailRefusal (audité)."""
+ try:
+  return _guard.check_instruction(text,context).text
+ except GuardrailRefusal as exc:
+  _audit_guard(d,uid,'guardrail_refused',str(exc),{'context':context,**(exc.verdict.as_dict() if exc.verdict else {'label':exc.label})})
+  raise
 @app.post('/api/auth/register',summary='Créer un compte (token Bearer retourné)',description='Crée un compte local et retourne un token opaque à coller dans Authorize. Corps : {"username": "alice", "password": "secret123"}.')
 def register(credentials:AuthCredentials):
  d=db()
@@ -194,11 +222,15 @@ def _profile_refine_steps(payload:ProfileRefinePrompt, uid=None):
  La réponse du modèle est normalisée puis présentée à l'utilisateur (aucune
  écriture en base) ; les étapes sont streamées dans le fil d'activité.
  """
- source=_refine_source(payload,uid)
+ d=db()
+ yield P.progress('guard','Vérification de la consigne (garde-fous)…')
+ try:instruction=_check_instruction(d,uid,payload.instruction,'profile_refine')
+ except GuardrailRefusal as e:yield P.error(str(e));return
+ source=_refine_source(payload,uid,d)
  yield P.progress('prepare',f'Préparation de la fiche et du CV ({len(source)} caractère(s) de base factuelle)…',cv_chars=len(source))
  yield P.progress('model','Appel du modèle IA : application de votre consigne à la fiche…',instruction=payload.instruction)
  try:
-  data,meta=refine_with_prompt(payload.data.model_dump(),payload.instruction,source)
+  data,meta=refine_with_prompt(payload.data.model_dump(),instruction,source)
  except ValueError as e:yield P.error(str(e));return
  except RuntimeError as e:yield P.error(str(e));return
  applied=bool(meta.get('applied',False));provider=meta.get('provider') or 'local';model=meta.get('model') or ''
@@ -208,7 +240,7 @@ def _profile_refine_steps(payload:ProfileRefinePrompt, uid=None):
  if meta.get('changes_summary'):yield P.progress('summary',meta['changes_summary'])
  if meta.get('warning'):yield P.progress('warning',meta['warning'])
  yield P.done(_refine_payload(data,meta))
-@app.post('/api/profile/refine')
+@app.post('/api/profile/refine',dependencies=LLM_LIMITED)
 def refine_profile(payload:ProfileRefinePrompt, request:Request):
  """Affine la fiche selon une consigne libre (CV = seule base factuelle).
 
@@ -217,37 +249,46 @@ def refine_profile(payload:ProfileRefinePrompt, request:Request):
  """
  d=db();u=current_user(request,d)
  try:
-  data,meta=refine_with_prompt(payload.data.model_dump(),payload.instruction,_refine_source(payload,_uid(u),d))
+  instruction=_check_instruction(d,_uid(u),payload.instruction,'profile_refine')
+  data,meta=refine_with_prompt(payload.data.model_dump(),instruction,_refine_source(payload,_uid(u),d))
+ except GuardrailRefusal as e:raise HTTPException(422,str(e))
  except ValueError as e:raise HTTPException(400,str(e))
  except RuntimeError as e:raise HTTPException(502,str(e))
  return _refine_payload(data,meta)
-@app.post('/api/profile/refine/stream')
+@app.post('/api/profile/refine/stream',dependencies=LLM_LIMITED)
 def refine_profile_stream(payload:ProfileRefinePrompt, request:Request):
  """:func:`refine_profile` en flux SSE : mêmes étapes et même charge utile finale, avec la progression en direct dans le fil d'activité."""
  d=db();u=current_user(request,d)
  return _stream(_safe(_profile_refine_steps(payload,_uid(u))))
 CV_IMPORT_NOTE='Analyse à relire et compléter avant validation : nom, métier principal/secondaire et compétences ont été pré-remplis, aucune donnée ne valide automatiquement le profil.'
-def _cv_import_steps(filename:str,content:bytes):
+def _cv_import_steps(filename:str,content:bytes,uid=None):
  yield P.progress('received',f'Fichier reçu : {filename or "CV"} ({max(1,len(content)//1024)} Ko)…',filename=filename or '',size=len(content))
  yield P.progress('extract','Extraction du texte du document…')
  text=text_from_file(upload_path(filename,content))
+ scan=_guard.scan_document(text,'cv');text=scan.text
+ for warning in scan.warnings:yield P.progress('warning',warning)
+ if scan.flagged:_audit_guard(db(),uid,'guardrail_neutralized','Passages suspects neutralisés dans le CV importé',{'kind':'cv','findings':scan.findings})
  yield P.progress('extract_done',f'Texte extrait : {len(text)} caractère(s). Analyse du CV (métiers, compétences, matrice)…')
  data,meta=analyze_cv(text)
  note=CV_IMPORT_NOTE
  if meta.get('provider')=='heuristic':
   note+=' Analyse locale (aucun modèle IA configuré) : le résumé du profil est déduit des faits détectés, complétez-le si besoin.'
+ if scan.warnings:meta={**meta,'guardrail_warnings':scan.warnings}
  yield P.done({'source_text':text,'data':data,'analysis':meta,'note':note})
-@app.post('/api/cv/import')
+def _read_cv_upload(file:UploadFile)->bytes:
+ if Path(file.filename or '').suffix.lower() not in ('.pdf','.docx','.txt'):raise HTTPException(400,'Format accepté: PDF, DOCX ou TXT')
+ content=file.file.read(_guard.MAX_UPLOAD_BYTES+1)
+ if len(content)>_guard.MAX_UPLOAD_BYTES:raise HTTPException(413,f'Fichier trop volumineux (maximum {_guard.MAX_UPLOAD_BYTES//(1024*1024)} Mo).')
+ return content
+@app.post('/api/cv/import',dependencies=LLM_LIMITED)
 def import_cv(request:Request,file:UploadFile=File(...)):
- current_user(request,db())
- if Path(file.filename).suffix.lower() not in ('.pdf','.docx','.txt'):raise HTTPException(400,'Format accepté: PDF, DOCX ou TXT')
- return _consume(_cv_import_steps(file.filename,file.file.read()))
-@app.post('/api/cv/import/stream')
+ uid=_uid(current_user(request,db()))
+ return _consume(_cv_import_steps(file.filename,_read_cv_upload(file),uid))
+@app.post('/api/cv/import/stream',dependencies=LLM_LIMITED)
 def import_cv_stream(request:Request,file:UploadFile=File(...)):
- current_user(request,db())
- if Path(file.filename).suffix.lower() not in ('.pdf','.docx','.txt'):raise HTTPException(400,'Format accepté: PDF, DOCX ou TXT')
- content=file.file.read()
- return _stream(_safe(_cv_import_steps(file.filename,content)))
+ uid=_uid(current_user(request,db()))
+ content=_read_cv_upload(file)
+ return _stream(_safe(_cv_import_steps(file.filename,content,uid)))
 def _job_view(d, uid, job, rating=None, profile=None):
  """Évaluation de l'annonce pour ce compte (jamais celle d'un autre compte)."""
  if uid is not None and rating is None:
@@ -477,6 +518,12 @@ def _import_url_steps(payload:OfferUrlImport, uid=None):
   yield P.error(str(exc));return
  found=', '.join(meta.get('extraction') or []) or 'aucune donnée d’annonce détectée'
  yield P.progress('extract',f'Page analysée ({found}). Intitulé retenu : {offer.get("title") or "introuvable"}.',extraction=meta.get('extraction') or [])
+ scan=_guard.scan_document(offer.get('description') or '','job_offer')
+ offer['description']=scan.text
+ for key in ('title','company'):
+  if offer.get(key):offer[key]=_guard.sanitize_rules(offer[key])[0][:300]
+ for warning in scan.warnings:yield P.progress('warning',warning)
+ if scan.flagged:_audit_guard(d,uid,'guardrail_neutralized','Passages suspects neutralisés dans une annonce importée',{'kind':'job_offer','url':link,'findings':scan.findings})
  if not str(offer.get('title') or '').strip():
   yield P.error('Intitulé du poste introuvable dans cette page : collez le lien d’une annonce précise, ou renseignez l’intitulé en repli.');return
  yield P.progress('prescore','Pré-notation heuristique puis complétion des champs manquants (heuristique + LLM light si configuré)…')
@@ -491,10 +538,10 @@ def _import_url_steps(payload:OfferUrlImport, uid=None):
  for warning in report['warnings']:
   yield P.progress('warning',warning)
  yield P.done(result)
-@app.post('/api/jobs/import-url')
+@app.post('/api/jobs/import-url',dependencies=LLM_LIMITED)
 def import_job_url(payload:OfferUrlImport, request:Request):
  return _consume(_import_url_steps(payload,_uid(current_user(request,db()))))
-@app.post('/api/jobs/import-url/stream')
+@app.post('/api/jobs/import-url/stream',dependencies=LLM_LIMITED)
 def import_job_url_stream(payload:OfferUrlImport, request:Request):
  uid=_uid(current_user(request,db()))
  def gen():yield from _import_url_steps(payload,uid)
@@ -665,7 +712,7 @@ def new_application(job_id:int, request:Request):
  d=db();u=current_user(request,d)
  try: a=create_application(d,job_id,_uid(u)); return {'id':a.id,'state':a.state}
  except ValueError as e: raise HTTPException(400,str(e))
-@app.post('/api/applications/{application_id}/generate')
+@app.post('/api/applications/{application_id}/generate',dependencies=LLM_LIMITED)
 def generate_application(application_id:int, request:Request):
  d=db();u=current_user(request,d);uid=_uid(u)
  try:
@@ -701,7 +748,7 @@ def _generate_events(d, application_id, uid=None):
  except ValueError as exc:
   yield P.error(str(exc));return
  yield P.done(_application_payload(d,a,None,None,uid))
-@app.post('/api/applications/{application_id}/generate/stream')
+@app.post('/api/applications/{application_id}/generate/stream',dependencies=LLM_LIMITED)
 def generate_application_stream(application_id:int, request:Request):
  uid=_uid(current_user(request,db()))
  def gen():
@@ -717,7 +764,7 @@ def _candidater_steps(job_id, uid=None):
   yield P.error(str(exc));return
  yield P.progress('created',f'Dossier #{app.id} créé, lancement de la génération…')
  yield from _generate_events(d,app.id,uid)
-@app.post('/api/applications/candidater/stream')
+@app.post('/api/applications/candidater/stream',dependencies=LLM_LIMITED)
 def candidater_stream(job_id:int, request:Request):
  uid=_uid(current_user(request,db()))
  def gen():yield from _candidater_steps(job_id,uid)
@@ -747,7 +794,7 @@ def audit_log(request:Request):
 # Boucle Rédacteur ↔ Évaluateur (LangGraph) : pitch / CV ATS itératifs
 from .refinement import run_refinement, revise_with_user_comments, refine_payload
 from .schemas import RefineFeedback
-@app.post('/api/applications/{application_id}/refine')
+@app.post('/api/applications/{application_id}/refine',dependencies=LLM_LIMITED)
 def refine_application(application_id:int, request:Request, document_type:str='pitch'):
  d=db();uid=_uid(current_user(request,d))
  try:
@@ -759,16 +806,18 @@ def refine_application(application_id:int, request:Request, document_type:str='p
   return payload
  except ValueError as e: raise HTTPException(400,str(e))
  except RuntimeError as e: raise HTTPException(502,str(e))
-@app.post('/api/applications/{application_id}/refine/feedback')
+@app.post('/api/applications/{application_id}/refine/feedback',dependencies=LLM_LIMITED)
 def refine_application_feedback(application_id:int, payload:RefineFeedback, request:Request):
  d=db();uid=_uid(current_user(request,d))
  try:
   _require_application(d,uid,application_id)
-  s=revise_with_user_comments(d,application_id,payload.comments,payload.document_type)
+  comments=_check_instruction(d,uid,payload.comments,'document_revision')
+  s=revise_with_user_comments(d,application_id,comments,payload.document_type)
   out=refine_payload(s)
   a=d.get(Application, application_id)
   if a: out['application']=_application_payload(d,a,None,None,uid)
   return out
+ except GuardrailRefusal as e: raise HTTPException(422,str(e))
  except ValueError as e: raise HTTPException(400,str(e))
  except RuntimeError as e: raise HTTPException(502,str(e))
 
